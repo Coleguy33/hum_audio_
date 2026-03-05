@@ -1,26 +1,316 @@
 import * as d3 from "d3";
 
-const clientId = "your_client_id_here";
-const params = new URLSearchParams(window.location.search);
-const code = params.get("code");
+const CLIENT_ID = "your_client_id_here";
+const REDIRECT_URI = "http://127.0.0.1:5173/callback";
+const SCOPES = "user-read-private user-read-email user-top-read";
 
-if (!code) {
-  redirectToAuthCodeFlow(clientId);
+let TIME_RANGE: string = "long_term"; // Made dynamic
+const LIMIT: string = "50";
+const ARTIST_PROFILE_ID: string = "7LwsFYi5ugJCKFsXmMVyua";
+
+// Global state variables
+let currentView: string = 'genres';
+let selectedGenre: any = null;
+let globalSimulation: any = null;
+let globalSvg: any = null;
+let globalG: any = null;
+let globalZoom: any = null;
+let storedGenreCoordinates: { [genre: string]: { x: number; y: number } } = {};
+let globalXScale: any = null;
+let globalYScale: any = null;
+let globalEnrichedTopArtists: any[] = [];
+let globalTopTracks: any = { items: [] };
+let globalMergedGenreDatabase: any[] = [];
+
+// --- Entry point ---
+
+const urlParams = new URLSearchParams(window.location.search);
+const code = urlParams.get("code");
+
+if (code) {
+  // Returning from Spotify auth — exchange code for token, clean up URL
+  const accessToken = await getAccessToken(code);
+  window.history.replaceState({}, document.title, "/");
+  await loadApp(accessToken);
 } else {
-  const timeRange: string = "long_term";
-  const limit: string = "50";
+  try {
+    const accessToken = await getValidToken();
+    await loadApp(accessToken);
+  } catch {
+    await redirectToAuthCodeFlow();
+  }
+}
 
-  const artistProfileId: string = "7LwsFYi5ugJCKFsXmMVyua";
-  const accessToken = await getAccessToken(clientId, code);
+// --- Global Visualization Functions ---
+
+// Function to get artists for a specific genre
+function getArtistsForGenre(genreName: string, enrichedArtists: any[]) {
+  return enrichedArtists.filter(artist => 
+    artist.genres && artist.genres.includes(genreName)
+  ).slice(0, 20); // Limit to top 20 artists
+}
+
+// Function to get songs for a specific genre
+function getSongsForGenre(genreName: string, enrichedArtists: any[], topTracks: any) {
+  const genreArtists = getArtistsForGenre(genreName, enrichedArtists);
+  const genreArtistIds = new Set(genreArtists.map(a => a.id));
+  
+  return topTracks.items.filter((track: any) =>
+    track.artists && track.artists.some((artist: any) => genreArtistIds.has(artist.id))
+  ).slice(0, 20); // Limit to top 20 songs
+}
+
+// Function to create drill-down data
+function createDrillDownData(genreName: string, type: 'artists' | 'songs') {
+  if (type === 'artists') {
+    const artists = getArtistsForGenre(genreName, globalEnrichedTopArtists);
+    return artists.map((artist, index) => ({
+      ...artist,
+      genre: artist.name,
+      score: 1 - (index * 0.05), // Decreasing score based on ranking
+      coordinates: {
+        x: Math.random() * 1000 - 500, // Random initial positions
+        y: Math.random() * 1000 - 500
+      }
+    }));
+  } else {
+    const songs = getSongsForGenre(genreName, globalEnrichedTopArtists, globalTopTracks);
+    return songs.map((song, index) => ({
+      ...song,
+      genre: song.name,
+      score: 1 - (index * 0.05),
+      coordinates: {
+        x: Math.random() * 1000 - 500,
+        y: Math.random() * 1000 - 500
+      }
+    }));
+  }
+}
+
+// Function to switch views
+function switchToDrillDown(genreName: string, type: 'artists' | 'songs') {
+  selectedGenre = genreName;
+  currentView = type;
+  
+  // Show back button
+  document.getElementById('backButton')?.classList.remove('hidden');
+  
+  // Update filter text
+  document.getElementById('filterText')!.textContent = type === 'artists' ? 'Songs' : 'Artists';
+  
+  // Get drill-down data
+  const drillDownData = createDrillDownData(genreName, type);
+  
+  // Update visualization with new data
+  updateVisualization(drillDownData);
+}
+
+// Function to return to genre view
+function backToGenres() {
+  currentView = 'genres';
+  selectedGenre = null;
+  
+  // Hide back button
+  document.getElementById('backButton')?.classList.add('hidden');
+  
+  // Reset filter text
+  document.getElementById('filterText')!.textContent = 'Artists';
+  
+  // Update visualization with original genre data
+  updateVisualization(globalMergedGenreDatabase);
+}
+
+// Function to update visualization with new data
+function updateVisualization(data: any[]) {
+  if (!globalG || !globalSimulation) return;
+  
+  // Remove existing elements
+  globalG.selectAll("*").remove();
+  
+  // Create new positions for simulation using global scales if available
+  const newPositions = data.map(d => ({
+    ...d,
+    originalX: d.originalX || (globalXScale ? globalXScale(parseInt(d.coordinates?.x || 0)) : (window.innerWidth * 0.5)),
+    originalY: d.originalY || (globalYScale ? globalYScale(parseInt(d.coordinates?.y || 0)) : (window.innerHeight * 0.5))
+  }));
+  
+  // Update simulation data
+  globalSimulation.nodes(newPositions);
+  
+  // Create new circles and labels
+  createVisualizationElements(newPositions);
+  
+  // Restart simulation
+  globalSimulation.alpha(0.3).restart();
+}
+
+// Function to create visualization elements
+function createVisualizationElements(positions: any[]) {
+  if (!globalG || !globalSimulation) return;
+  
+  // Create circles
+  const newCircles = globalG
+    .selectAll("circle")
+    .data(positions)
+    .enter()
+    .append("circle")
+    .attr("cx", (d) => d.originalX)
+    .attr("cy", (d) => d.originalY)
+    .attr("r", (d) => (d.score * 50 + 2) * 0.7) // Slightly smaller for drill-down
+    .attr("fill", "#FFFFFF")
+    .attr("stroke", "#FFFFFF")
+    .attr("stroke-width", 2)
+    .attr("opacity", 0.8)
+    .on("mouseover", function (event, d) {
+      d3.select(this).attr("fill", "#F59E0B");
+
+      d3.select("#tooltip")
+        .style("opacity", 1)
+        .html(
+          `<strong>${d.genre}</strong><br/>
+           ${currentView === 'artists' ? 'Followers: ' + (d.followers || 'N/A') : 'Popularity: ' + (d.popularity || 'N/A')}<br/>
+           ${currentView === 'artists' ? 'Artist' : 'Song'}`,
+        );
+    })
+    .on("mousemove", function (event) {
+      d3.select("#tooltip")
+        .style("left", event.pageX + 15 + "px")
+        .style("top", event.pageY + 15 + "px");
+    })
+    .on("mouseout", function () {
+      d3.select(this).attr("fill", "#FFFFFF");
+      d3.select("#tooltip").style("opacity", 0);
+    })
+    .on("click", function (event, d) {
+      if (currentView === 'genres') {
+        // Switch to artists view for this genre
+        switchToDrillDown(d.genre, 'artists');
+      } else if (currentView === 'artists') {
+        // Switch to songs view for this genre
+        switchToDrillDown(selectedGenre, 'songs');
+      }
+    });
+
+  // Create labels
+  const newLabels = globalG
+    .selectAll("text")
+    .data(positions)
+    .enter()
+    .append("text")
+    .attr("class", "genre-label")
+    .attr("x", (d) => d.originalX + 5)
+    .attr("y", (d) => d.originalY - 5)
+    .attr("fill", "white")
+    .attr("font-size", "12px")
+    .attr("font-family", "sans-serif")
+    .text((d) => d.genre.length > 15 ? d.genre.substring(0, 15) + "..." : d.genre);
+
+  // Update simulation tick handler
+  globalSimulation.on("tick", () => {
+    newCircles
+      .attr("cx", (d: any) => d.x)
+      .attr("cy", (d: any) => d.y);
+    
+    newLabels
+      .attr("x", (d: any) => d.x + 5)
+      .attr("y", (d: any) => d.y - 5);
+  });
+}
+
+// --- App logic ---
+
+// Function to highlight search results
+function highlightSearchResults(searchTerm: string) {
+  if (!searchTerm) {
+    // Reset all nodes to normal appearance
+    d3.selectAll("circle").attr("fill", "#FFFFFF").attr("opacity", 0.8);
+    d3.selectAll("text").attr("fill", "white").attr("opacity", 0.8);
+    return;
+  }
+
+  // Dim all nodes first
+  d3.selectAll("circle").attr("fill", "#FFFFFF").attr("opacity", 0.3);
+  d3.selectAll("text").attr("fill", "white").attr("opacity", 0.3);
+
+  // Show matching results at normal opacity (no highlighting or enlarging)
+  if (currentView === 'genres') {
+    // Show matching genres at normal opacity
+    d3.selectAll("circle").filter(function(d: any) {
+      return d.genre.toLowerCase().includes(searchTerm);
+    }).attr("opacity", 0.8);
+
+    d3.selectAll("text").filter(function(d: any) {
+      return d.genre.toLowerCase().includes(searchTerm);
+    }).attr("opacity", 0.8);
+  } else {
+    // Show matching artists or songs at normal opacity
+    d3.selectAll("circle").filter(function(d: any) {
+      return d.genre.toLowerCase().includes(searchTerm);
+    }).attr("opacity", 0.8);
+
+    d3.selectAll("text").filter(function(d: any) {
+      return d.genre.toLowerCase().includes(searchTerm);
+    }).attr("opacity", 0.8);
+  }
+}
+
+// Function to refresh data with new time range
+async function refreshData() {
+  try {
+    const accessToken = await getValidToken();
+    
+    // Fetch new data with updated time range
+    const topArtists = await fetchTopArtists(accessToken, TIME_RANGE, LIMIT);
+    const topTracks = await fetchTopTracks(accessToken, TIME_RANGE, LIMIT);
+    
+    const artistIDsFromTopTracks = getArtistIDsFromTracks(topTracks);
+    const artistsFromTopTracks = await fetchSeveralArtists(accessToken, artistIDsFromTopTracks);
+    
+    const enrichedTopTrackArtists = await fetchAndMergeArtistData(artistsFromTopTracks);
+    const enrichedTopArtists = await fetchAndMergeArtistData(topArtists);
+    
+    // Store data globally for use in drill-down
+    globalEnrichedTopArtists = enrichedTopArtists;
+    globalTopTracks = topTracks;
+    
+    // Recalculate genres
+    const topArtistGenres = calculateTopGenresFromArtists(enrichedTopArtists);
+    const topSongGenres = calculateTopGenresFromTracks(enrichedTopTrackArtists);
+    parseArtistsToGenres(enrichedTopArtists, topArtistGenres);
+    parseArtistsToGenres(enrichedTopTrackArtists, topSongGenres);
+    const mergedGenreDatabase = mergeGenreLists(topArtistGenres, topSongGenres);
+    await updateGenresWithCoordinates(mergedGenreDatabase);
+    
+    // Store genre database globally
+    globalMergedGenreDatabase = mergedGenreDatabase;
+    
+    // Create positions using the stored scales
+    const originalPositions = mergedGenreDatabase.map(d => ({
+      ...d,
+      originalX: globalXScale(parseInt(d.coordinates.x.toString())),
+      originalY: globalYScale(parseInt(d.coordinates.y.toString()))
+    }));
+    
+    // Update visualization
+    currentView = 'genres';
+    selectedGenre = null;
+    updateVisualization(mergedGenreDatabase);
+    
+  } catch (error) {
+    console.error("Error refreshing data:", error);
+  }
+}
+
+async function loadApp(accessToken: string) {
   const profile = await fetchProfile(accessToken);
-  const topArtists = await fetchTopArtists(accessToken, timeRange, limit);
-  const topTracks = await fetchTopTracks(accessToken, timeRange, limit);
-  const artist = await fetchArtistProfile(accessToken, artistProfileId);
+  const topArtists = await fetchTopArtists(accessToken, TIME_RANGE, LIMIT);
+  const topTracks = await fetchTopTracks(accessToken, TIME_RANGE, LIMIT);
+  const artist = await fetchArtistProfile(accessToken, ARTIST_PROFILE_ID);
 
   const artistIDsFromTopTracks = getArtistIDsFromTracks(topTracks);
   const artistsFromTopTracks = await fetchSeveralArtists(
     accessToken,
-    artistIDsFromTopTracks
+    artistIDsFromTopTracks,
   );
 
   const enrichedTopTrackArtists: {
@@ -30,12 +320,11 @@ if (!code) {
   }[] = await fetchAndMergeArtistData(artistsFromTopTracks);
 
   const enrichedTopArtists: { id: string; genres: string[]; name: string }[] =
-    //enrich top artists with ENAO genres
     await fetchAndMergeArtistData(topArtists);
-  //enrich artists from top tracks with ENAO genres
-  // const enrichedArtistsFromTracks: { id: string; genres: string[] }[] =
-  //   await fetchAndMergeArtistData(artistsFromTopTracks);
-  //troubleshooting backend API call for fetching genres
+
+  // Store data globally for use in drill-down
+  globalEnrichedTopArtists = enrichedTopArtists;
+  globalTopTracks = topTracks;
 
   //const artistDatabase to store artists from both top artists and top tracks
   //list of artist objects
@@ -56,6 +345,9 @@ if (!code) {
   parseArtistsToGenres(enrichedTopTrackArtists, topSongGenres);
   const mergedGenreDatabase = mergeGenreLists(topArtistGenres, topSongGenres);
   await updateGenresWithCoordinates(mergedGenreDatabase);
+  
+  // Store genre database globally
+  globalMergedGenreDatabase = mergedGenreDatabase;
 
   console.log(
     "profile:",
@@ -69,60 +361,25 @@ if (!code) {
     "enriched top artists:",
     enrichedTopArtists,
     "enriched artists from top tracks:",
-    enrichedTopTrackArtists
+    enrichedTopTrackArtists,
   );
   console.log("top genres based on top artists:", topArtistGenres);
-
   console.log("top genres based on top tracks:", topSongGenres);
-
-  // console.log("merged top genres:", mergedTopGenres);
-
-  // console.log(
-  //   "genre database from top artists (unranked):",
-  //   genreDatabase_topArtists
-  // );
-  // console.log(
-  //   "genre database from top tracks (unranked):",
-  //   genreDatabase_topTracks
-  // );
   console.log("merged genre database (unranked):", mergedGenreDatabase);
   console.log("coords:", mergedGenreDatabase[0].coordinates.x);
 
-  //ENAO SCALING OF GENRE MAPPINGS
-  // // //genre visualization using d3
-  // // Select the #content div and append an SVG
-  // const contentDiv = d3.select("#content");
-  // //ENAO page size
-  // const width = 1610,
-  //   height = 22683;
-
-  // const svg = contentDiv
-  //   .append("svg")
-  //   .attr("width", width)
-  //   .attr("height", height)
-  //   .classed("w-full h-full", true) // Tailwind utility classes
-  //   .style("background-color", "transparent");
-
-  // // Scales to position nodes dynamically
-
-  // const xScale = d3
-  //   .scaleLinear()
-  //   .domain([0, width])
-  //   .range([50, width - 50]);
-  // const yScale = d3
-  //   .scaleLinear()
-  //   .domain([0, height])
-  //   .range([50, height - 50]);
-
   //NORMALIZED GENRE MAPPING
-  const svgWidth = window.innerWidth;
-  const svgHeight = window.innerHeight;
+  // Calculate available space for the content area
+  const contentElement = document.getElementById("content");
+  const contentRect = contentElement?.getBoundingClientRect();
+  const svgWidth = contentRect?.width || window.innerWidth;
+  const svgHeight = contentRect?.height || window.innerHeight;
 
   const xValues = mergedGenreDatabase.map((d) =>
-    parseInt(d.coordinates.x.toString())
+    parseInt(d.coordinates.x.toString()),
   );
   const yValues = mergedGenreDatabase.map((d) =>
-    parseInt(d.coordinates.y.toString())
+    parseInt(d.coordinates.y.toString()),
   );
 
   const xMin = d3.min(xValues) ?? 0;
@@ -130,18 +387,23 @@ if (!code) {
   const yMin = d3.min(yValues) ?? 0;
   const yMax = d3.max(yValues) ?? svgHeight;
 
-  const horizontalPadding = 50; // or 100 for more space
+  const horizontalPadding = 80;
   const xScale = d3
     .scaleLinear()
     .domain([xMin, xMax])
     .range([horizontalPadding, svgWidth - horizontalPadding]);
 
-  const verticalPadding = 50;
+  const verticalPadding = 80;
   const yScale = d3
     .scaleLinear()
     .domain([yMin, yMax])
     .range([verticalPadding, svgHeight - verticalPadding]);
 
+  // Store scales globally for use in refreshData
+  globalXScale = xScale;
+  globalYScale = yScale;
+
+  // Create SVG that fills the content area
   const contentDiv = d3.select("#content");
   const svg = contentDiv
     .append("svg")
@@ -149,139 +411,336 @@ if (!code) {
     .attr("preserveAspectRatio", "xMidYMid meet")
     .style("width", "100%")
     .style("height", "100%")
-    .classed("w-full h-full", true)
     .style("background-color", "transparent");
 
-  // Bind data and create genre circles
-  svg
-    .selectAll("circle")
-    .data(
-      mergedGenreDatabase
-      // mergedGenreDatabase.filter((d) => {
-      //   const x = parseInt(d.coordinates.x.toString());
-      //   const y = parseInt(d.coordinates.y.toString());
-      //   console.log("x:", x);
-      //   console.log("y:", y);
-      //   return !isNaN(x) && !isNaN(y);
-      // })
-    )
-    .enter()
-    .append("circle")
-
-    .attr("cx", (d) => {
-      const x = parseInt(d.coordinates.x.toString());
-      return xScale(x);
-    })
-    .attr("cy", (d) => {
-      const y = parseInt(d.coordinates.y.toString());
-      return yScale(y);
-    })
-    .attr("r", (d) => d.score * 50 + 2)
-    // .attr("r", 5)
-    .attr("fill", "#FFFFFF")
-    .attr("stroke", "#FFFFFF")
-    .attr("stroke-width", 2)
-    .attr("opacity", 0.8)
-    .on("mouseover", function (event, d) {
-      d3.select(this).attr("fill", "#F59E0B");
-
-      d3.select("#tooltip")
-        .style("opacity", 1)
-        .html(
-          `<strong>${d.genre}</strong><br/>
-           Minutes listened: <span class="text-gray-300">___</span><br/>
-           Top song: <span class="text-gray-300">___</span><br/>
-           Top artist: <span class="text-gray-300">___</span>`
-        );
-    })
-    .on("mousemove", function (event) {
-      d3.select("#tooltip")
-        .style("left", event.pageX + 15 + "px")
-        .style("top", event.pageY + 15 + "px");
-    })
-    .on("mouseout", function () {
-      d3.select(this).attr("fill", "#FFFFFF");
-
-      d3.select("#tooltip").style("opacity", 0);
+  // Add zoom behavior for dynamic node positioning
+  let currentZoom = 1;
+  const zoom = d3.zoom<SVGSVGElement, unknown>()
+    .scaleExtent([0.1, 10])
+    .on("zoom", (event) => {
+      const { transform } = event;
+      currentZoom = transform.k;
+      
+      // Apply transformation to the entire group
+      g.attr("transform", transform);
+      
+      // Update force simulation based on zoom level
+      updateForceSimulation(currentZoom);
     });
-  // .on("mouseover", function () {
-  //   d3.select(this).attr("fill", "#F59E0B");
-  // })
-  // .on("mouseout", function () {
-  //   d3.select(this).attr("fill", "#1E40AF");
-  // });
 
-  svg
-    .selectAll("text")
-    .data(
-      mergedGenreDatabase.filter((d) => {
-        const x = parseInt(d.coordinates.x.toString());
-        const y = parseInt(d.coordinates.y.toString());
-        return !isNaN(x) && !isNaN(y);
+  svg.call(zoom);
+
+  // Set global references
+  globalSvg = svg;
+  globalZoom = zoom;
+
+  // Create a group for all visualization elements
+  const g = svg.append("g");
+  globalG = g; // Set global reference
+
+  // Function to get artists for a specific genre
+  function getArtistsForGenre(genreName: string, enrichedArtists: any[]) {
+    return enrichedArtists.filter(artist => 
+      artist.genres && artist.genres.includes(genreName)
+    ).slice(0, 20); // Limit to top 20 artists
+  }
+
+  // Function to get songs for a specific genre
+  function getSongsForGenre(genreName: string, enrichedArtists: any[], topTracks: any) {
+    const genreArtists = getArtistsForGenre(genreName, enrichedArtists);
+    const genreArtistIds = new Set(genreArtists.map(a => a.id));
+    
+    return topTracks.items.filter((track: any) =>
+      track.artists && track.artists.some((artist: any) => genreArtistIds.has(artist.id))
+    ).slice(0, 20); // Limit to top 20 songs
+  }
+
+  // Function to create drill-down data
+  function createDrillDownData(genreName: string, type: 'artists' | 'songs') {
+    if (type === 'artists') {
+      const artists = getArtistsForGenre(genreName, enrichedTopArtists);
+      return artists.map((artist, index) => ({
+        ...artist,
+        genre: artist.name,
+        score: 1 - (index * 0.05), // Decreasing score based on ranking
+        coordinates: {
+          x: Math.random() * 1000 - 500, // Random initial positions
+          y: Math.random() * 1000 - 500
+        }
+      }));
+    } else {
+      const songs = getSongsForGenre(genreName, enrichedTopArtists, topTracks);
+      return songs.map((song, index) => ({
+        ...song,
+        genre: song.name,
+        score: 1 - (index * 0.05),
+        coordinates: {
+          x: Math.random() * 1000 - 500,
+          y: Math.random() * 1000 - 500
+        }
+      }));
+    }
+  }
+
+  // Function to switch views
+  function switchToDrillDown(genreName: string, type: 'artists' | 'songs') {
+    selectedGenre = genreName;
+    currentView = type;
+    
+    // Show back button
+    document.getElementById('backButton')?.classList.remove('hidden');
+    
+    // Update filter text
+    document.getElementById('filterText')!.textContent = type === 'artists' ? 'Songs' : 'Artists';
+    
+    // Get drill-down data
+    const drillDownData = createDrillDownData(genreName, type);
+    
+    // Update visualization with new data
+    updateVisualization(drillDownData);
+  }
+
+  // Function to return to genre view
+  function backToGenres() {
+    currentView = 'genres';
+    selectedGenre = null;
+    
+    // Hide back button
+    document.getElementById('backButton')?.classList.add('hidden');
+    
+    // Reset filter text
+    document.getElementById('filterText')!.textContent = 'Artists';
+    
+    // Update visualization with original genre data
+    updateVisualization(mergedGenreDatabase);
+  }
+
+  // Function to update visualization with new data
+  function updateVisualization(data: any[]) {
+    // Remove existing elements
+    g.selectAll("*").remove();
+    
+    // Create new positions for simulation using global scales
+    const newPositions = data.map(d => ({
+      ...d,
+      originalX: d.originalX || (globalXScale ? globalXScale(parseInt(d.coordinates?.x || 0)) : parseInt(d.coordinates?.x || 0)),
+      originalY: d.originalY || (globalYScale ? globalYScale(parseInt(d.coordinates?.y || 0)) : parseInt(d.coordinates?.y || 0))
+    }));
+    
+    // Update simulation data
+    simulation.nodes(newPositions);
+    
+    // Create new circles and labels
+    createVisualizationElements(newPositions);
+    
+    // Restart simulation
+    simulation.alpha(0.3).restart();
+  }
+
+  // Function to create visualization elements
+  function createVisualizationElements(positions: any[]) {
+    // Create circles
+    const newCircles = g
+      .selectAll("circle")
+      .data(positions)
+      .enter()
+      .append("circle")
+      .attr("cx", (d) => d.originalX)
+      .attr("cy", (d) => d.originalY)
+      .attr("r", (d) => (d.score * 50 + 2) * 0.7) // Slightly smaller for drill-down
+      .attr("fill", "#FFFFFF")
+      .attr("stroke", "#FFFFFF")
+      .attr("stroke-width", 2)
+      .attr("opacity", 0.8)
+      .on("mouseover", function (event, d) {
+        d3.select(this).attr("fill", "#F59E0B");
+
+        d3.select("#tooltip")
+          .style("opacity", 1)
+          .html(
+            `<strong>${d.genre}</strong><br/>
+             ${currentView === 'artists' ? 'Followers: ' + (d.followers || 'N/A') : 'Popularity: ' + (d.popularity || 'N/A')}<br/>
+             ${currentView === 'artists' ? 'Artist' : 'Song'}`,
+          );
       })
-    )
-    .enter()
-    .append("text")
-    .attr("class", "genre-label")
-    .attr("x", (d) => {
-      const x = parseInt(d.coordinates.x.toString());
-      return xScale(x) + 5;
-    })
-    .attr("y", (d) => {
-      const y = parseInt(d.coordinates.y.toString());
-      return yScale(y) - 5;
-    })
-    .attr("fill", "white")
-    .attr("font-size", "14px")
-    .attr("font-family", "sans-serif")
-    .text((d) => d.genre);
+      .on("mousemove", function (event) {
+        d3.select("#tooltip")
+          .style("left", event.pageX + 15 + "px")
+          .style("top", event.pageY + 15 + "px");
+      })
+      .on("mouseout", function () {
+        d3.select(this).attr("fill", "#FFFFFF");
+        d3.select("#tooltip").style("opacity", 0);
+      })
+      .on("click", function (event, d) {
+        if (currentView === 'genres') {
+          // Switch to artists view for this genre
+          switchToDrillDown(d.genre, 'artists');
+        } else if (currentView === 'artists') {
+          // Switch to songs view for this genre
+          switchToDrillDown(selectedGenre, 'songs');
+        }
+      });
+
+    // Create labels
+    const newLabels = g
+      .selectAll("text")
+      .data(positions)
+      .enter()
+      .append("text")
+      .attr("class", "genre-label")
+      .attr("x", (d) => d.originalX + 5)
+      .attr("y", (d) => d.originalY - 5)
+      .attr("fill", "white")
+      .attr("font-size", "12px")
+      .attr("font-family", "sans-serif")
+      .text((d) => d.genre.length > 15 ? d.genre.substring(0, 15) + "..." : d.genre);
+
+    // Update simulation tick handler
+    simulation.on("tick", () => {
+      newCircles
+        .attr("cx", (d: any) => d.x)
+        .attr("cy", (d: any) => d.y);
+      
+      newLabels
+        .attr("x", (d: any) => d.x + 5)
+        .attr("y", (d: any) => d.y - 5);
+    });
+  }
+  const originalPositions = mergedGenreDatabase.map(d => ({
+    ...d,
+    originalX: xScale(parseInt(d.coordinates.x.toString())),
+    originalY: yScale(parseInt(d.coordinates.y.toString()))
+  }));
+
+  // Initialize force simulation with proper typing
+  const simulation = d3.forceSimulation<any>(originalPositions)
+    .force("x", d3.forceX<any>(d => d.originalX).strength(0.1))
+    .force("y", d3.forceY<any>(d => d.originalY).strength(0.1))
+    .force("charge", d3.forceManyBody<any>().strength(-50))
+    .force("collide", d3.forceCollide<any>().radius(d => (d.score * 50 + 2) + 5))
+    .alphaDecay(0.01)
+    .stop();
+
+  // Set global simulation reference
+  globalSimulation = simulation;
+
+  // Function to update force simulation based on zoom
+  function updateForceSimulation(zoomLevel: number) {
+    if (zoomLevel > 2.0) {
+      // Only spread out when significantly zoomed in
+      simulation
+        .force("x", d3.forceX<any>(d => d.originalX).strength(0.1))
+        .force("y", d3.forceY<any>(d => d.originalY).strength(0.1))
+        .force("charge", d3.forceManyBody<any>().strength(-50 * zoomLevel))
+        .alpha(0.2)
+        .restart();
+    } else {
+      // Keep at original positions when zoomed out or slightly zoomed in
+      simulation
+        .force("x", d3.forceX<any>(d => d.originalX).strength(0.5))
+        .force("y", d3.forceY<any>(d => d.originalY).strength(0.5))
+        .force("charge", d3.forceManyBody<any>().strength(-20))
+        .alpha(0.3)
+        .restart();
+    }
+  }
+
+  // Update positions on each simulation tick - handled in createVisualizationElements
+
+  // Add event listeners for UI controls
+  document.getElementById('filterToggle')?.addEventListener('click', () => {
+    if (selectedGenre && currentView !== 'genres') {
+      const newType = currentView === 'artists' ? 'songs' : 'artists';
+      switchToDrillDown(selectedGenre, newType);
+    }
+  });
+
+  document.getElementById('backButton')?.addEventListener('click', backToGenres);
+
+  // Reset button functionality
+  document.getElementById('resetButton')?.addEventListener('click', () => {
+    // Reset zoom
+    svg.transition().duration(750).call(
+      zoom.transform,
+      d3.zoomIdentity
+    );
+    
+    // Only reset to genre view if we're not already in a drill-down view
+    if (currentView === 'genres') {
+      // We're already in genre view, just reset the visualization
+      updateVisualization(globalMergedGenreDatabase);
+    } else {
+      // We're in a drill-down view, stay in the current view but reset the data
+      if (selectedGenre) {
+        const drillDownData = createDrillDownData(selectedGenre, currentView as 'artists' | 'songs');
+        updateVisualization(drillDownData);
+      }
+    }
+    
+    // Reset force simulation
+    updateForceSimulation(1);
+  });
+
+  // Search functionality
+  const searchInput = document.querySelector('input[type="text"]') as HTMLInputElement;
+  searchInput?.addEventListener('input', (e) => {
+    const searchTerm = (e.target as HTMLInputElement).value.toLowerCase();
+    highlightSearchResults(searchTerm);
+  });
+
+  // Time range selector
+  document.getElementById('timeRangeSelector')?.addEventListener('change', async (e) => {
+    const newTimeRange = (e.target as HTMLSelectElement).value;
+    TIME_RANGE = newTimeRange;
+    
+    // Reload data with new time range
+    await refreshData();
+  });
+
+  // Initialize with genre data
+  createVisualizationElements(originalPositions);
 
   //contour map
   const genreData = mergedGenreDatabase;
-
   genreData.forEach((d) => {
     d.coordinates.x = parseInt(d.coordinates.x.toString());
     d.coordinates.y = parseInt(d.coordinates.y.toString());
   });
 
-  populateUI(
-    profile,
-    topArtists,
-    topTracks,
-    artist
-    // topArtistGenres
-  );
+  populateUI(profile, topArtists, topTracks, artist);
 }
 
-export async function redirectToAuthCodeFlow(clientId: string) {
-  // TODO: Redirect to Spotify authorization page
+// --- Auth ---
+
+export async function redirectToAuthCodeFlow(): Promise<void> {
   const verifier = generateCodeVerifier(128);
   const challenge = await generateCodeChallenge(verifier);
 
-  localStorage.setItem("verifier", verifier);
+  localStorage.setItem("pkce_verifier", verifier);
 
-  const params = new URLSearchParams();
-  params.append("client_id", clientId);
-  params.append("response_type", "code");
-  params.append("redirect_uri", "http://localhost:5173/callback");
-  params.append("scope", "user-read-private user-read-email user-top-read");
-  params.append("code_challenge_method", "S256");
-  params.append("code_challenge", challenge);
+  const params = new URLSearchParams({
+    client_id: CLIENT_ID,
+    response_type: "code",
+    redirect_uri: REDIRECT_URI,
+    scope: SCOPES,
+    code_challenge_method: "S256",
+    code_challenge: challenge,
+  });
 
-  document.location = `https://accounts.spotify.com/authorize?${params.toString()}`;
+  window.location.href = `https://accounts.spotify.com/authorize?${params.toString()}`;
 }
-function generateCodeVerifier(length: number) {
-  let text = "";
-  let possible =
+
+function generateCodeVerifier(length: number): string {
+  const possible =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-
-  for (let i = 0; i < length; i++) {
-    text += possible.charAt(Math.floor(Math.random() * possible.length));
-  }
-  return text;
+  const values = crypto.getRandomValues(new Uint8Array(length));
+  return Array.from(values)
+    .map((x) => possible[x % possible.length])
+    .join("");
 }
 
-async function generateCodeChallenge(codeVerifier: string) {
+async function generateCodeChallenge(codeVerifier: string): Promise<string> {
   const data = new TextEncoder().encode(codeVerifier);
   const digest = await window.crypto.subtle.digest("SHA-256", data);
   return btoa(String.fromCharCode.apply(null, [...new Uint8Array(digest)]))
@@ -290,19 +749,17 @@ async function generateCodeChallenge(codeVerifier: string) {
     .replace(/=+$/, "");
 }
 
-export async function getAccessToken(
-  clientId: string,
-  code: string
-): Promise<string> {
-  // TODO: Get access token for code
-  const verifier = localStorage.getItem("verifier");
+export async function getAccessToken(code: string): Promise<string> {
+  const verifier = localStorage.getItem("pkce_verifier");
+  if (!verifier) throw new Error("No PKCE verifier found in localStorage.");
 
-  const params = new URLSearchParams();
-  params.append("client_id", clientId);
-  params.append("grant_type", "authorization_code");
-  params.append("code", code);
-  params.append("redirect_uri", "http://localhost:5173/callback");
-  params.append("code_verifier", verifier!);
+  const params = new URLSearchParams({
+    client_id: CLIENT_ID,
+    grant_type: "authorization_code",
+    code,
+    redirect_uri: REDIRECT_URI,
+    code_verifier: verifier,
+  });
 
   const result = await fetch("https://accounts.spotify.com/api/token", {
     method: "POST",
@@ -310,12 +767,62 @@ export async function getAccessToken(
     body: params,
   });
 
-  const { access_token } = await result.json();
+  if (!result.ok)
+    throw new Error(
+      `Token exchange failed: ${result.status} ${result.statusText}`,
+    );
+
+  const { access_token, refresh_token, expires_in } = await result.json();
+
+  localStorage.setItem("access_token", access_token);
+  localStorage.setItem("refresh_token", refresh_token);
+  localStorage.setItem("token_expiry", String(Date.now() + expires_in * 1000));
+  localStorage.removeItem("pkce_verifier"); // single-use, clean up
+
   console.log("Access token: ", access_token);
   return access_token;
 }
 
-// getting profile data from Spotify WebAPI
+async function refreshAccessToken(): Promise<string> {
+  const refreshToken = localStorage.getItem("refresh_token");
+  if (!refreshToken) throw new Error("No refresh token available.");
+
+  const params = new URLSearchParams({
+    client_id: CLIENT_ID,
+    grant_type: "refresh_token",
+    refresh_token: refreshToken,
+  });
+
+  const result = await fetch("https://accounts.spotify.com/api/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: params,
+  });
+
+  if (!result.ok) throw new Error(`Token refresh failed: ${result.status}`);
+
+  const { access_token, refresh_token, expires_in } = await result.json();
+
+  localStorage.setItem("access_token", access_token);
+  if (refresh_token) localStorage.setItem("refresh_token", refresh_token);
+  localStorage.setItem("token_expiry", String(Date.now() + expires_in * 1000));
+
+  return access_token;
+}
+
+async function getValidToken(): Promise<string> {
+  const token = localStorage.getItem("access_token");
+  const expiry = parseInt(localStorage.getItem("token_expiry") ?? "0");
+
+  if (token && Date.now() < expiry - 60_000) return token; // still valid (60s buffer)
+
+  if (localStorage.getItem("refresh_token")) return await refreshAccessToken();
+
+  throw new Error("No valid token — user must re-authenticate.");
+}
+
+// --- Spotify API ---
+
 async function fetchProfile(token: string): Promise<UserProfile> {
   const result = await fetch("https://api.spotify.com/v1/me", {
     method: "GET",
@@ -327,7 +834,7 @@ async function fetchProfile(token: string): Promise<UserProfile> {
 async function fetchTopArtists(
   token: string,
   timeRange: string,
-  limit: string
+  limit: string,
 ): Promise<any> {
   const result = await fetch(
     "https://api.spotify.com/v1/me/top/artists?time_range=" +
@@ -337,7 +844,7 @@ async function fetchTopArtists(
     {
       method: "GET",
       headers: { Authorization: `Bearer ${token}` },
-    }
+    },
   );
   return await result.json();
 }
@@ -345,7 +852,7 @@ async function fetchTopArtists(
 async function fetchTopTracks(
   token: string,
   timeRange: string,
-  limit: string
+  limit: string,
 ): Promise<any> {
   const result = await fetch(
     "https://api.spotify.com/v1/me/top/tracks?time_range=" +
@@ -355,33 +862,24 @@ async function fetchTopTracks(
     {
       method: "GET",
       headers: { Authorization: `Bearer ${token}` },
-    }
+    },
   );
   return await result.json();
 }
 
-//trying to get artists objects for each track + add them to a list. I initially tried
-// doing more sensible approach without making API call (line 233), but results in different formatting than topArtists
-
-//return list of artist objects of topTracks, send it to fetchAndMergeArtistData
-
 function getArtistIDsFromTracks(tracks: trackList) {
-  //create list of artistIDs from topTracks
   const artistIDs: string[] = [];
   tracks.items.forEach((track: any) => {
-    artistIDs.push(track.artists[0].id); //adding the primary artist to the list
+    artistIDs.push(track.artists[0].id);
   });
-
   return artistIDs;
 }
 
-//calling backend python file
-//get genres
 async function fetchGenres(artistIds: string[]) {
   const response = await fetch(
     `http://127.0.0.1:8000/get-genres/?artistIds=${artistIds.join(
-      "&artistIds="
-    )}`
+      "&artistIds=",
+    )}`,
   );
   const data = await response.json();
   return data;
@@ -389,14 +887,14 @@ async function fetchGenres(artistIds: string[]) {
 
 async function fetchArtistProfile(
   token: string,
-  artistProfileId: string
+  artistProfileId: string,
 ): Promise<any> {
   const result = await fetch(
     "https://api.spotify.com/v1/artists/" + artistProfileId,
     {
       method: "GET",
       headers: { Authorization: `Bearer ${token}` },
-    }
+    },
   );
   return await result.json();
 }
@@ -407,135 +905,107 @@ async function fetchSeveralArtists(token: string, artistIDs: string[]) {
     idString += id + ",";
   });
 
-  //use idString to call Spotify API
   const result = await fetch(
     "https://api.spotify.com/v1/artists/?ids=" + idString,
     {
       method: "GET",
       headers: { Authorization: `Bearer ${token}` },
-    }
+    },
   );
   return await result.json();
 }
+
 async function fetchAndMergeArtistData(artists: artistList) {
-  const formattedArtists = { items: artists.artists || artists.items || [] }; //formattedArtists makes sure class name of artist list is "items", instead of "artists"
+  const formattedArtists = { items: artists.artists || artists.items || [] };
   console.log("formatted artists:", formattedArtists);
-  const artistIds = getArtistIDs(formattedArtists); // Extract only the IDs
-  const genresDict = await fetchGenres(artistIds); // Fetch genres from backend
-  // Merge genres with the existing artist data
+  const artistIds = getArtistIDs(formattedArtists);
+  const genresDict = await fetchGenres(artistIds);
   const enrichedArtists = formattedArtists.items.map((artist) => ({
     ...artist,
-    genres: [
-      ...new Set([
-        // Use new Set() to remove duplicate genres
-        ...artist.genres, // Keep the existing genres
-        ...(genresDict[artist.id] || []), // Add additional genres from genresDict
-      ]),
-    ],
+    genres: [...new Set([...artist.genres, ...(genresDict[artist.id] || [])])],
   }));
 
   return enrichedArtists;
 }
 
-// take object array of artists, return array of artist ids (string)
-//NOTE- maximum of 50 items in array
 function getArtistIDs(artists: any) {
-  const artistList = artists.items || artists.artists || []; // Check which property exists
-  return artistList.map((artist: any) => artist.id); // Extract artist IDs
+  const artistList = artists.items || artists.artists || [];
+  return artistList.map((artist: any) => artist.id);
 }
 
 function calculateTopGenresFromArtists(
-  enrichedArtistsDict: Array<{ id: string; genres: string[] }>
+  enrichedArtistsDict: Array<{ id: string; genres: string[] }>,
 ) {
-  // const genreCounts: { [key: string]: number } = {};
   const genreList: Genres = [];
 
   enrichedArtistsDict.forEach((artist, index) => {
-    const weight = 1 / (index + 1); // Higher-ranked artists get more weight
-    const numGenres = artist.genres.length || 1; // Avoid division by zero
+    const weight = 1 / (index + 1);
+    const numGenres = artist.genres.length || 1;
 
     artist.genres.forEach((genre) => {
-      // genreCounts[genre] = (genreCounts[genre] || 0) + weight / numGenres; //if genre already stored, add weight to existing weight- if new genre, use 0
-      const existingGenre = genreList.find((g) => g.genre === genre); // Find if the genre already exists in the list
-
-      if (existingGenre) {
-        // If genre exists, update its score
-        existingGenre.score += weight / numGenres;
-      } else {
-        // If genre is new, create a new Genre object and add it to genreList
-        genreList.push({
-          genre: genre,
-          artists: [], // Initialize with an empty array or relevant data
-          coordinates: { x: 0, y: 0 }, // Replace with actual coordinates if needed
-          score: weight / numGenres,
-        });
-      }
-    });
-  });
-
-  // return Object.entries(genreCounts).sort((a, b) => b[1] - a[1]); // Sort by weight
-
-  return genreList.sort((a, b) => b.score - a.score);
-}
-
-//do the same for top tracks
-function calculateTopGenresFromTracks(
-  enrichedArtistsDict: Array<{ id: string; genres: string[] }>
-) {
-  // const genreCounts: { [key: string]: number } = {};
-  const genreList: Genres = [];
-
-  enrichedArtistsDict.forEach((artist, index) => {
-    const weight = 1 / (index + 1); // Higher-ranked artists get more weight
-    const numGenres = artist.genres.length || 1; // Avoid division by zero
-
-    artist.genres.forEach((genre) => {
-      // genreCounts[genre] = (genreCounts[genre] || 0) + weight / numGenres; //if genre already stored, add weight to existing weight- if new genre, use 0
-      const existingGenre = genreList.find((g) => g.genre === genre); //Find if genre already exists in the list
-
-      if (existingGenre) {
-        // If genre exists, update its score
-        existingGenre.score += weight / numGenres;
-      } else {
-        // If genre is new, create a new Genre object and add it to genreList
-        genreList.push({
-          genre: genre,
-          artists: [], //initialize with empty array or relevant data
-          coordinates: { x: 0, y: 0 }, // Replace with actual coordinates if needed
-          score: weight / numGenres,
-        });
-      }
-    });
-  });
-
-  // return Object.entries(genreCounts).sort((a, b) => b[1] - a[1]); // Sort by weight
-
-  return genreList.sort((a, b) => b.score - a.score);
-}
-
-// Function to parse through enriched artists lists and add genres to the Genre[] object
-function parseArtistsToGenres(
-  enrichedArtistsDict: Array<{ id: string; genres: string[]; name: string }>,
-  genreList: Genres
-): Genres {
-  // const genres: Genres = [];
-
-  enrichedArtistsDict.forEach((artist) => {
-    artist.genres.forEach((genre) => {
-      // Check if the genre already exists in the genres array
       const existingGenre = genreList.find((g) => g.genre === genre);
 
       if (existingGenre) {
-        // If the genre exists, add the artist to the artists array if not already added
+        existingGenre.score += weight / numGenres;
+      } else {
+        genreList.push({
+          genre: genre,
+          artists: [],
+          coordinates: { x: 0, y: 0 },
+          score: weight / numGenres,
+        });
+      }
+    });
+  });
+
+  return genreList.sort((a, b) => b.score - a.score);
+}
+
+function calculateTopGenresFromTracks(
+  enrichedArtistsDict: Array<{ id: string; genres: string[] }>,
+) {
+  const genreList: Genres = [];
+
+  enrichedArtistsDict.forEach((artist, index) => {
+    const weight = 1 / (index + 1);
+    const numGenres = artist.genres.length || 1;
+
+    artist.genres.forEach((genre) => {
+      const existingGenre = genreList.find((g) => g.genre === genre);
+
+      if (existingGenre) {
+        existingGenre.score += weight / numGenres;
+      } else {
+        genreList.push({
+          genre: genre,
+          artists: [],
+          coordinates: { x: 0, y: 0 },
+          score: weight / numGenres,
+        });
+      }
+    });
+  });
+
+  return genreList.sort((a, b) => b.score - a.score);
+}
+
+function parseArtistsToGenres(
+  enrichedArtistsDict: Array<{ id: string; genres: string[]; name: string }>,
+  genreList: Genres,
+): Genres {
+  enrichedArtistsDict.forEach((artist) => {
+    artist.genres.forEach((genre) => {
+      const existingGenre = genreList.find((g) => g.genre === genre);
+
+      if (existingGenre) {
         if (!existingGenre.artists.includes(artist.name)) {
           existingGenre.artists.push(artist.name);
         }
       } else {
-        // If the genre does not exist, create a new genre object and add it to the genres array
         genreList.push({
           genre: genre,
-          artists: [artist.name], // Add the artist to the new genre's artists list
-          coordinates: { x: 0, y: 0 }, // You can adjust coordinates if needed
+          artists: [artist.name],
+          coordinates: { x: 0, y: 0 },
           score: 0,
         });
       }
@@ -545,83 +1015,40 @@ function parseArtistsToGenres(
   return genreList;
 }
 
-// // Function to merge two Genre[] arrays into one
-// function mergeGenreLists(list1: Genres, list2: Genres): Genres {
-//   const mergedGenres: Genres = [];
-
-//   // Helper function to add or merge genres
-//   function addOrMergeGenre(genre: Genre) {
-//     const existingGenre = mergedGenres.find((g) => g.genre === genre.genre);
-
-//     if (existingGenre) {
-//       // Merge artists if the genre already exists
-//       genre.artists.forEach((artist) => {
-//         if (!existingGenre.artists.includes(artist)) {
-//           existingGenre.artists.push(artist);
-//         }
-//       });
-//     } else {
-//       // Add new genre if it doesn't exist
-//       mergedGenres.push({
-//         genre: genre.genre,
-//         artists: genre.artists,
-//         coordinates: genre.coordinates,
-//         score: genre.score,
-//       });
-//     }
-//   }
-
-//   // Add all genres from the first list
-//   list1.forEach((genre) => addOrMergeGenre(genre));
-
-//   // Add all genres from the second list
-//   list2.forEach((genre) => addOrMergeGenre(genre));
-
-//   return mergedGenres;
-// }
-
 function mergeGenreLists(
   list1: Genres,
   list2: Genres,
   artistWeight: number = 0.5,
-  songWeight: number = 0.5
+  songWeight: number = 0.5,
 ): Genres {
   const mergedGenres: Genres = [];
 
-  // Helper function to add or merge genres
   function addOrMergeGenre(genre: Genre, weight: number) {
     const existingGenre = mergedGenres.find((g) => g.genre === genre.genre);
 
     if (existingGenre) {
-      // Merge artists if the genre already exists
       genre.artists.forEach((artist) => {
         if (!existingGenre.artists.includes(artist)) {
           existingGenre.artists.push(artist);
         }
       });
-
-      // Update the score using weighted sum
       existingGenre.score += genre.score * weight;
     } else {
-      // Add new genre with weighted score
       mergedGenres.push({
         genre: genre.genre,
-        artists: [...genre.artists], // Clone artists array
-        coordinates: genre.coordinates, // Keep coordinates from one list
-        score: genre.score * weight, // Apply weight
+        artists: [...genre.artists],
+        coordinates: genre.coordinates,
+        score: genre.score * weight,
       });
     }
   }
 
-  // Merge genres from both lists with respective weights
   list1.forEach((genre) => addOrMergeGenre(genre, artistWeight));
   list2.forEach((genre) => addOrMergeGenre(genre, songWeight));
 
-  // Sort by score in descending order
   return mergedGenres.sort((a, b) => b.score - a.score);
 }
 
-// Function to fetch coordinates for genres, including additional properties (color, font_size)
 async function fetchGenreCoordinates(genres: string[]): Promise<{
   [genre: string]: {
     coordinates: { x: number; y: number };
@@ -632,48 +1059,45 @@ async function fetchGenreCoordinates(genres: string[]): Promise<{
   const response = await fetch(
     `http://127.0.0.1:8000/get-genre-coordinates/?genres=${genres
       .map((genre) => encodeURIComponent(genre))
-      .join("&genres=")}`
+      .join("&genres=")}`,
   );
   const data = await response.json();
-  return data; // Expected format: { "genre1": { coordinates: { x: 0, y: 0 }, color: "#ff5733", font_size: "14px" }, ... }
+  return data;
 }
 
-// Update combinedGenres with the fetched coordinates, color, and font_size
 async function updateGenresWithCoordinates(combinedGenres: Genres) {
-  // Extract only the genre names
   const genreNames = combinedGenres.map((genre) => genre.genre);
-
-  // Fetch the coordinates and other properties
-  const coordinatesData = await fetchGenreCoordinates(genreNames);
-
-  // Update the combinedGenres list with the fetched data
+  
+  // Only fetch coordinates for genres we haven't seen before
+  const newGenres = genreNames.filter(genre => !storedGenreCoordinates[genre]);
+  
+  if (newGenres.length > 0) {
+    const coordinatesData = await fetchGenreCoordinates(newGenres);
+    
+    // Store the new coordinates
+    Object.keys(coordinatesData).forEach(genre => {
+      storedGenreCoordinates[genre] = coordinatesData[genre].coordinates;
+    });
+  }
+  
+  // Apply stored coordinates to all genres
   combinedGenres.forEach((genre) => {
-    if (coordinatesData[genre.genre]) {
-      genre.coordinates = coordinatesData[genre.genre].coordinates;
-      // genre.color = coordinatesData[genre.genre].color;
-      // genre.font_size = coordinatesData[genre.genre].font_size;
+    if (storedGenreCoordinates[genre.genre]) {
+      genre.coordinates = storedGenreCoordinates[genre.genre];
     }
   });
+  
   return combinedGenres;
 }
-
-// //takes in merged top genres list and merged genre database, updates the database with the scores from top genres
-// function updateGenresWithScores(topGenres: [string, number][], genreList: Genres) {
-//   //for each genre in genreList, get scores from topGenres
-//   genreList.forEach((genre) => {
-//     genre.score =
-//   })
-//   }
 
 function populateUI(
   profile: UserProfile,
   topArtists: any = { items: [] },
   topTracks: any = { items: [] },
-  artist: artistProfile
-  // artistGenres: artistGenres
+  artist: artistProfile,
 ) {
   const checkbox = document.getElementById(
-    "showGenreNames"
+    "showGenreNames",
   ) as HTMLInputElement;
   checkbox.addEventListener("change", () => {
     const show = checkbox.checked;
@@ -724,7 +1148,6 @@ function populateUI(
     }
   }
 
-  //display artist profile
   document.getElementById("artistName")!.innerText = artist.name;
   if (artist.images[0]) {
     const artistImage = new Image(200, 200);
