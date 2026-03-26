@@ -1,6 +1,6 @@
 import * as d3 from "d3";
 
-const CLIENT_ID = "2e09b5c382a44f29a81b0c72ffba8b16";
+const CLIENT_ID = import.meta.env.VITE_SPOTIFY_CLIENT_ID || "2e09b5c382a44f29a81b0c72ffba8b16";
 const REDIRECT_URI = "http://127.0.0.1:5173/callback";
 const SCOPES = "user-read-private user-read-email user-top-read";
 
