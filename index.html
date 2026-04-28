@@ -31,7 +31,7 @@
         </div>
 
         <div class="flex items-center">
-          <div id="avatar" class="w-8 h-8 rounded-full overflow-hidden"></div>
+          <div id="avatar" class="w-8 h-8 rounded-full overflow-hidden cursor-pointer hover:opacity-80 transition-opacity"></div>
         </div>
       </header>
 
@@ -149,6 +149,163 @@
       id="tooltip"
       class="absolute bg-black text-white text-sm rounded p-2 shadow-lg pointer-events-none opacity-0 transition-opacity duration-200 z-50"
     ></div>
+
+    <!-- Profile Modal -->
+    <div id="profileModal" class="fixed inset-0 bg-black bg-opacity-90 z-50 hidden overflow-y-auto">
+      <div class="min-h-screen p-4">
+        <!-- Header -->
+        <div class="flex justify-between items-center mb-6">
+          <div class="flex items-center">
+            <h1 class="font-chakra font-bold text-3xl petch tracking-tighter text-white">
+              hum
+            </h1>
+            <span class="font-chakra font-bold bg-red-500 text-xs px-2 py-1 rounded ml-1 text-black">
+              fm
+            </span>
+          </div>
+          <div class="w-1/3">
+            <input
+              type="text"
+              placeholder="search genres, songs, artists..."
+              class="w-full bg-gray-800 border border-gray-700 rounded-full px-3 py-1 text-sm text-gray-300"
+            />
+          </div>
+          <div class="text-right">
+            <div id="modalProfileName" class="text-lg font-semibold"></div>
+            <div id="modalCurrentSong" class="text-sm text-gray-400"></div>
+          </div>
+          <button id="closeProfile" class="text-gray-400 hover:text-white text-2xl ml-4">&times;</button>
+        </div>
+
+        <!-- Main Content Grid -->
+        <div class="grid grid-cols-12 gap-6 max-w-7xl mx-auto">
+          <!-- Left Column - Artist Info -->
+          <div class="col-span-3">
+            <div class="bg-gray-900 rounded-lg p-6">
+              <!-- Profile Picture -->
+              <div class="flex justify-center mb-6">
+                <div id="modalProfileAvatar" class="w-32 h-32 rounded-full overflow-hidden"></div>
+              </div>
+              
+              <!-- Currently Listening -->
+              <div class="mb-6">
+                <h3 class="text-xs uppercase text-gray-400 mb-2">currently listening to</h3>
+                <p id="modalCurrentlyListening" class="text-sm">-</p>
+              </div>
+              
+              <!-- Bio -->
+              <div class="mb-6">
+                <h3 class="text-xs uppercase text-gray-400 mb-2">bio</h3>
+                <p id="modalBio" class="text-sm">-</p>
+              </div>
+              
+              <!-- Genres -->
+              <div class="mb-6">
+                <h3 class="text-xs uppercase text-gray-400 mb-2">genre(s)</h3>
+                <div id="modalGenres" class="flex flex-wrap gap-2"></div>
+              </div>
+              
+              <!-- Tour Info -->
+              <div class="mb-6">
+                <h3 class="text-xs uppercase text-gray-400 mb-2">currently on tour</h3>
+                <p id="modalTourInfo" class="text-sm">-</p>
+              </div>
+              
+              <!-- User Stats -->
+              <div class="text-center">
+                <p id="modalUserDays" class="text-sm">-</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Middle Column - Stats & Maps -->
+          <div class="col-span-6">
+            <!-- Artist Stats -->
+            <div class="bg-gray-900 rounded-lg p-6 mb-6">
+              <div class="flex justify-between items-center mb-4">
+                <div>
+                  <div class="text-2xl font-bold">#156</div>
+                  <div class="text-sm text-gray-400">new artists</div>
+                </div>
+                <div>
+                  <div class="text-2xl font-bold">#7</div>
+                  <div class="text-sm text-gray-400">san antonio artists</div>
+                </div>
+                <div>
+                  <div class="text-2xl font-bold">#2</div>
+                  <div class="text-sm text-gray-400">new texas country</div>
+                </div>
+                <button class="bg-red-500 text-black px-4 py-2 rounded font-semibold hover:bg-red-600">
+                  save artist
+                </button>
+              </div>
+            </div>
+
+            <!-- Listeners in Texas -->
+            <div class="bg-gray-900 rounded-lg p-6 mb-6">
+              <h3 class="text-lg font-semibold mb-4">listeners in texas</h3>
+              <div class="relative h-48 bg-gray-800 rounded flex items-center justify-center">
+                <div class="text-center">
+                  <div class="text-gray-400">Interactive Map</div>
+                  <div class="text-sm">Dallas, Austin, San Antonio, Houston</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Most Listeners -->
+            <div class="bg-gray-900 rounded-lg p-6 mb-6">
+              <h3 class="text-lg font-semibold mb-4">most listeners</h3>
+              <div class="space-y-2">
+                <div class="flex justify-between">
+                  <span>1. Dallas, US</span>
+                  <span class="text-gray-400">51.2k listeners</span>
+                </div>
+                <div class="flex justify-between">
+                  <span>2. Houston, US</span>
+                  <span class="text-gray-400">43.8k listeners</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Latest Demos -->
+            <div class="bg-gray-900 rounded-lg p-6 mb-6">
+              <h3 class="text-lg font-semibold mb-4">latest demos</h3>
+              <div id="modalLatestDemos" class="space-y-2"></div>
+            </div>
+
+            <!-- Most Concerts -->
+            <div class="bg-gray-900 rounded-lg p-6">
+              <h3 class="text-lg font-semibold mb-4">most concerts</h3>
+              <div class="space-y-2">
+                <div class="flex justify-between">
+                  <span>1. Dallas, US</span>
+                  <span class="text-gray-400">93 concerts</span>
+                </div>
+                <div class="flex justify-between">
+                  <span>2. San Antonio, US</span>
+                  <span class="text-gray-400">48 concerts</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right Column - Top Listeners & Discography -->
+          <div class="col-span-3">
+            <!-- Top Listeners -->
+            <div class="bg-gray-900 rounded-lg p-6 mb-6">
+              <h3 class="text-lg font-semibold mb-4">top listeners</h3>
+              <div id="modalTopListeners" class="space-y-3"></div>
+            </div>
+
+            <!-- Discography -->
+            <div class="bg-gray-900 rounded-lg p-6">
+              <h3 class="text-lg font-semibold mb-4">discography</h3>
+              <div id="modalDiscography" class="space-y-4"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
 
     <div class="hidden">
       <div id="profile">
